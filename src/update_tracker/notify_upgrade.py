@@ -112,7 +112,8 @@ def main():
 
             update_cursor = conn.cursor()
             update_cursor.execute(
-                "UPDATE audit.update_schedule SET next_upgrade = %s WHERE hostname = %s",
+                "UPDATE audit.user_managed"
+                " SET next_upgrade = %s WHERE hostname = %s",
                 (upgrade_dt, hostname)
             )
             conn.commit()

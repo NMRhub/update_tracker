@@ -10,11 +10,36 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Iterable
 
 import psycopg
 
 from update_tracker import postgres_connect, update_tracker_logger, HostLimit, HostSpec, add_common_args, setup_logging, load_config, build_host_limits
 from update_tracker.query import query_ansible
+
+class Filter:
+
+    def __init__(self):
+        self._fn =  self._pass_any
+        self._hosts = None
+
+    def filter(self,host):
+        return self._fn(host)
+
+    def limit(self,hosts:None | Iterable[str]):
+        if hosts is not None:
+            self._hosts = hosts
+            self._fn = self._just_hosts
+
+    def _pass_any(self,_):
+        return True
+
+    def _just_hosts(self,host):
+        return host in self._hosts
+
+filter = Filter()
+
+
 
 REBOOT_TIMEOUT = 300      # seconds to wait for host to come back
 POLL_INTERVAL = 15        # seconds between SSH reconnect attempts
@@ -87,12 +112,14 @@ def get_kernel_issues(conn: psycopg.Connection) -> list[tuple[str, bool, bool]]:
 
 
 def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int):
-    hosts = get_kernel_issues(conn)
-    if not hosts:
+    issue_hosts = get_kernel_issues(conn)
+    if not issue_hosts:
         print("No servers with kernel issues.")
         return
+    print(f"Found {len(issue_hosts)} server(s) with kernel issues.\n")
+    hosts = [h for h in issue_hosts if  filter.filter(h[0])]
+    print(f"Filtered to  {len(hosts)} server(s)\n")
 
-    print(f"Found {len(hosts)} server(s) with kernel issues.\n")
 
     results: dict[str, str] = {}
     threads: list[threading.Thread] = []
@@ -422,15 +449,16 @@ def do_apply(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int
             print(f"FAILED: {e}")
             update_tracker_logger.error(f"{hostname}: apply upgrade exception: {e}")
 
-
+BLURB = """kernel reboots servers with old kernels"""
 def main():
-    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter,epilog=BLURB)
     parser.add_argument('action', choices=['reboot', 'update', 'kernel', 'apply'],
                         help="Action to perform")
     add_common_args(parser)
     parser.add_argument('-s', '--server', action='append', help="limit to just these servers")
 
     args = parser.parse_args()
+    filter.limit(args.server)
     setup_logging(args)
     config = load_config(args)
     a = config['ansible']
@@ -439,7 +467,8 @@ def main():
 
     conn = postgres_connect(config)
 
-    if args.action in ('kernel', 'update', 'apply'):
+    inv = None
+    if args.action in ('kernel', 'update', 'apply','reboot'):
         inv = query_ansible(a['config'], a['inventory'])
 
     if args.action == 'kernel':

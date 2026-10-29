@@ -26,6 +26,17 @@ def _is_old_ubuntu(version: str, current: str) -> bool:
     return parts(version) < parts(current)
 
 
+def store_operating_system(conn, hostname: str, operating_system: str):
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO audit.operating_system (hostname, operating_system)
+        VALUES (%s, %s)
+        ON CONFLICT (hostname) DO UPDATE SET
+            operating_system = EXCLUDED.operating_system
+    ''', (hostname, operating_system))
+    conn.commit()
+
+
 def store_update(conn, hostname: str,
                  last_update_date: datetime.date | None,
                  sample_time: datetime.datetime,
@@ -58,6 +69,7 @@ def main():
                         help="Only sample this single server")
     parser.add_argument('-n', '--now', action='store_true',
                         help="Resample all hosts regardless of last sample time")
+    parser.add_argument('--reset', action='store_true',help='delete all update database entries') 
 
     args = parser.parse_args()
     setup_logging(args)
@@ -78,6 +90,11 @@ def main():
 
     sample_time = datetime.datetime.now(datetime.timezone.utc)
 
+    if args.reset:
+        cursor = conn.cursor()
+        cursor.execute('delete FROM audit.host_updates')
+        update_tracker_logger.info(f"Deleted {cursor.rowcount} existing entries")
+        conn.commit()
     # Determine which hosts to sample
     if args.server:
         hosts_to_sample = [args.server]
@@ -135,8 +152,10 @@ def main():
                 update_tracker_logger.info(
                     f"{host}: update={update_info}, "
                     f"kernel_needs_reboot={r.kernel_needs_reboot}, kernel_available={r.kernel_available}, "
-                    f"ubuntu={r.ubuntu_version}, old_version={old_version}"
+                    f"ubuntu={r.ubuntu_version}, os={r.os_name}, old_version={old_version}"
                 )
+                if r.os_name:
+                    store_operating_system(conn, host, r.os_name)
                 store_update(conn, host, r.update, sample_time,
                              r.kernel_needs_reboot, r.kernel_available, old_version)
                 processed += 1
