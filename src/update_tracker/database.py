@@ -21,7 +21,7 @@ class Overdue:
                 + len(self.kernel_needs_reboot) + len(self.kernel_available) + len(self.old_version))
 
 
-def report(conn, host_spec: HostSpec, show_all: bool = False):
+def report(conn, host_spec: HostSpec, show_all: bool = False, exclude: set[str] | None = None):
     """Query database and return overdue hosts checked against per-host limits.
 
     Args:
@@ -49,6 +49,8 @@ def report(conn, host_spec: HostSpec, show_all: bool = False):
         if not host_spec.filter(hostname):
             continue
         if hostname in scheduled_hosts:
+            continue
+        if exclude and hostname in exclude:
             continue
 
         update_limit = host_spec.host_limits.get(hostname, 0)

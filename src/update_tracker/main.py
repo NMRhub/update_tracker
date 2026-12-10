@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import datetime
+import sys
 from concurrent.futures import Future
 
 from update_tracker import update_tracker_logger, postgres_connect, add_common_args, setup_logging, load_config, build_host_limits
@@ -95,6 +96,7 @@ def main():
         cursor.execute('delete FROM audit.host_updates')
         update_tracker_logger.info(f"Deleted {cursor.rowcount} existing entries")
         conn.commit()
+        sys.exit(0)
     # Determine which hosts to sample
     if args.server:
         hosts_to_sample = [args.server]

@@ -11,6 +11,8 @@ def main():
     add_common_args(parser)
     parser.add_argument('--all', dest='show_all', action='store_true',
                         help="Include hosts that have a regular update schedule (suppressed by default)")
+    parser.add_argument('--prod', action='store_true', default=False,
+                        help="Include servers listed under plugins/production in the config (suppressed by default)")
 
     args = parser.parse_args()
     setup_logging(args)
@@ -25,7 +27,8 @@ def main():
 
     hs = HostSpec(host_limits=host_limits)
 
-    issues = report(conn, hs, show_all=args.show_all)
+    exclude = set() if args.prod else set(config.get('plugins', {}).get('production') or [])
+    issues = report(conn, hs, show_all=args.show_all, exclude=exclude)
     conn.close()
 
     # Display results

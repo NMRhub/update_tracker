@@ -1,0 +1,259 @@
+---
+# Thursday update. Plays run strictly in order; each play must finish on all
+# its hosts before the next begins. any_errors_fatal aborts the whole playbook
+# on any failure. Hostnames must already exist in the ansible inventory.
+#
+# Run: ansible-playbook thursday_update.yml
+#
+# A log of every step's output is written on the control node to
+# ./thursday_update_<YYYYmmdd-HHMMSS>.log (next to this playbook).
+# Log entries are written in an "always" section so they are recorded even
+# when a step fails.
+
+- name: 0. Choose log file
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Set run log path
+      ansible.builtin.set_fact:
+        run_log: "{{ playbook_dir }}/thursday_update_{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}.log"
+
+    - name: Start log file
+      ansible.builtin.copy:
+        dest: "{{ run_log }}"
+        content: |
+          Thursday update started {{ lookup('pipe', 'date -Is') }}
+        mode: "0640"
+
+    - name: Show log path
+      ansible.builtin.debug:
+        msg: "Logging to {{ run_log }}"
+
+- name: 1. apt-get update on all servers
+  hosts:
+    - data17.nmrhub.org
+    - data17replicant.nmrhub.org
+    - receiver.usnan.org
+    - nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: apt-get update
+      block:
+        - name: apt-get update
+          ansible.builtin.command: apt-get update
+          register: apt_update
+          changed_when: true
+      always:
+        - name: Log apt-get update
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 1. apt-get update | rc={{ apt_update.rc | default('n/a') }} ===
+              {{ apt_update.stdout | default('') }}
+              {{ apt_update.stderr | default('') }}
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false
+
+- name: 2. Disable website for Thursday update
+  hosts: nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: disable-for-thursday-update.sh
+      block:
+        - name: Run disable-for-thursday-update.sh
+          ansible.builtin.command: /web/api.nmrhub.org/scripts/disable-for-thursday-update.sh
+          register: disable_site
+          changed_when: true
+      always:
+        - name: Log disable-for-thursday-update.sh
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 2. disable-for-thursday-update.sh | rc={{ disable_site.rc | default('n/a') }} ===
+              {{ disable_site.stdout | default('') }}
+              {{ disable_site.stderr | default('') }}
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false
+
+- name: 3. Stop and disable postgresql on data17
+  hosts: data17.nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: Stop postgresql
+      block:
+        - name: systemctl disable postgresql --now
+          ansible.builtin.command: systemctl disable postgresql --now
+          register: pg_disable
+          changed_when: true
+
+        - name: Verify postgresql is stopped (abort playbook if not)
+          ansible.builtin.command: systemctl is-active postgresql
+          register: pg_state
+          changed_when: false
+          failed_when: pg_state.stdout | trim != 'inactive'
+      always:
+        - name: Log postgresql stop
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 3. systemctl disable postgresql --now | rc={{ pg_disable.rc | default('n/a') }} ===
+              {{ pg_disable.stdout | default('') }}
+              {{ pg_disable.stderr | default('') }}
+              is-active: {{ pg_state.stdout | default('n/a') }}
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false
+
+- name: 4. Upgrade packages and reboot
+  hosts:
+    - data17.nmrhub.org
+    - data17replicant.nmrhub.org
+    - receiver.usnan.org
+    - nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+    # Multi-line blocks apt prints for packages it did not upgrade.
+    held_back_regex: >-
+      (?m)^The following (?:packages have been kept back|upgrades have been deferred due to phasing):\n(?:[ ]+.*\n?)+
+  tasks:
+    - name: Upgrade and reboot
+      block:
+        - name: apt-get upgrade
+          ansible.builtin.command: >-
+            apt-get upgrade -y --allow-downgrades
+            -o Dpkg::Options::="--force-confnew"
+          environment:
+            DEBIAN_FRONTEND: noninteractive
+          register: apt_upgrade
+          changed_when: true
+
+        - name: Show packages kept back or deferred by phasing
+          ansible.builtin.debug:
+            msg: >-
+              {{ apt_upgrade.stdout | regex_findall(held_back_regex)
+              | default([]) | join('\n')
+              | default('none kept back or deferred', true) }}
+
+        - name: Reboot and wait for host to come back
+          ansible.builtin.reboot:
+            reboot_timeout: 1800
+          register: reboot_result
+      always:
+        - name: Log apt-get upgrade and reboot
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 4. apt-get upgrade | rc={{ apt_upgrade.rc | default('n/a') }} ===
+              {{ apt_upgrade.stdout | default('') }}
+              {{ apt_upgrade.stderr | default('') }}
+              --- kept back / deferred by phasing ---
+              {{ (apt_upgrade.stdout | default('') | regex_findall(held_back_regex) | join('\n')) or 'none' }}
+              --- reboot ---
+              rebooted={{ reboot_result.rebooted | default('n/a') }} elapsed={{ reboot_result.elapsed | default('n/a') }}s
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false
+
+- name: 5. Wait for all reboots to complete
+  hosts:
+    - data17.nmrhub.org
+    - data17replicant.nmrhub.org
+    - receiver.usnan.org
+    - nmrhub.org
+  become: true
+  any_errors_fatal: true
+  gather_facts: false
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: Wait until host is reachable
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        timeout: 1800
+
+    - name: Log host reachable
+      ansible.builtin.shell: cat >> "{{ log_file }}"
+      args:
+        stdin: |
+          === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 5. reachable after reboot ===
+      delegate_to: localhost
+      become: false
+      throttle: 1
+      changed_when: false
+
+- name: 6. Enable and start postgresql on data17
+  hosts: data17.nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: Start postgresql
+      block:
+        - name: systemctl enable postgresql --now
+          ansible.builtin.command: systemctl enable postgresql --now
+          register: pg_enable
+          changed_when: true
+
+        - name: Verify postgresql is running (abort playbook if not)
+          ansible.builtin.command: systemctl is-active postgresql
+          register: pg_state
+          changed_when: false
+          failed_when: pg_state.stdout | trim != 'active'
+      always:
+        - name: Log postgresql start
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 6. systemctl enable postgresql --now | rc={{ pg_enable.rc | default('n/a') }} ===
+              {{ pg_enable.stdout | default('') }}
+              {{ pg_enable.stderr | default('') }}
+              is-active: {{ pg_state.stdout | default('n/a') }}
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false
+
+- name: 7. Turn website maintenance off
+  hosts: nmrhub.org
+  become: true
+  any_errors_fatal: true
+  vars:
+    log_file: "{{ hostvars['localhost'].run_log }}"
+  tasks:
+    - name: website-maintenance.py --off
+      block:
+        - name: website-maintenance.py --off
+          ansible.builtin.command: /web/api.nmrhub.org/scripts/website-maintenance.py --off
+          register: maint_off
+          changed_when: true
+      always:
+        - name: Log website-maintenance.py --off
+          ansible.builtin.shell: cat >> "{{ log_file }}"
+          args:
+            stdin: |
+              === {{ lookup('pipe', 'date -Is') }} | {{ inventory_hostname }} | 7. website-maintenance.py --off | rc={{ maint_off.rc | default('n/a') }} ===
+              {{ maint_off.stdout | default('') }}
+              {{ maint_off.stderr | default('') }}
+          delegate_to: localhost
+          become: false
+          throttle: 1
+          changed_when: false

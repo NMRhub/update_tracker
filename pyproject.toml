@@ -9,8 +9,10 @@ dependencies = [
 	"keyrings.efile",
 	"nmrboxemail",
 	"postgresql_access",
+	"pretty-subprocess",
 	"psycopg",
 	"PySide6",
+	"requests",
 ]
 requires-python= ">= 3.10"
 readme = "README.md"

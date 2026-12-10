@@ -2,7 +2,9 @@
 import argparse
 import concurrent.futures
 import datetime
+import importlib
 import os
+import pkgutil
 import queue
 import re
 import select
@@ -10,9 +12,12 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import psycopg
+
+from update_tracker import plugins
+from update_tracker.plugins import PluginConfig, PluginStatus
 
 from update_tracker import postgres_connect, update_tracker_logger, HostLimit, HostSpec, add_common_args, setup_logging, load_config, build_host_limits
 from update_tracker.query import query_ansible
@@ -99,6 +104,39 @@ def monitor_reboot(hostname: str, account: str, keyfile: Path, results: dict):
     update_tracker_logger.error(f"{hostname}: did not come back within {REBOOT_TIMEOUT}s")
 
 
+def load_plugins(config: dict) -> list[tuple[str, Callable[[PluginConfig], PluginStatus]]]:
+    """Find modules in the plugins package that define status() and have a
+    top-level key in config matching the module name."""
+    found = []
+    for info in pkgutil.iter_modules(plugins.__path__):
+        if info.name not in config:
+            update_tracker_logger.warning(f"no config for plugin {info.name}")
+            continue
+        module = importlib.import_module(f'{plugins.__name__}.{info.name}')
+        fn = getattr(module, 'status', None)
+        if callable(fn):
+            found.append((info.name, fn))
+    return found
+
+
+def apply_plugin_holds(config: dict, hosts: list[str]) -> list[str]:
+    """Return hosts with those held by any plugin removed."""
+    held = {}
+    for name, fn in load_plugins(pconfig := config['plugins']):
+        try:
+            result = fn(PluginConfig(pconfig[name], list(hosts)))
+        except Exception as e:
+            update_tracker_logger.error(f"plugin {name} failed: {e}")
+            raise
+        update_tracker_logger.info(f"plugin {name}: hold {result.hold}")
+        for h in result.hold:
+            held[h] = name
+    for hostname in hosts:
+        if hostname in held:
+            print(f"{hostname}: held by plugin {held[hostname]}, skipping")
+    return [h for h in hosts if h not in held]
+
+
 def get_kernel_issues(conn: psycopg.Connection) -> list[tuple[str, bool, bool]]:
     """Return hosts with kernel issues as (hostname, needs_reboot, available)."""
     cursor = conn.cursor()
@@ -111,7 +149,20 @@ def get_kernel_issues(conn: psycopg.Connection) -> list[tuple[str, bool, bool]]:
     return [(row[0], bool(row[1]), bool(row[2])) for row in cursor.fetchall()]
 
 
-def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int):
+def clear_kernel_needs_reboot(conn: psycopg.Connection, hostname: str):
+    """Clear the "kernel reboot needed" status after a successful reboot."""
+    cursor = conn.cursor()
+    cursor.execute('''
+        UPDATE audit.host_updates
+        SET kernel_needs_reboot = false
+        WHERE hostname = %s
+    ''', (hostname,))
+    conn.commit()
+    update_tracker_logger.info(f"{hostname}: cleared kernel reboot needed status")
+
+
+def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int,
+              config: dict, dry_run: bool = False):
     issue_hosts = get_kernel_issues(conn)
     if not issue_hosts:
         print("No servers with kernel issues.")
@@ -119,6 +170,8 @@ def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: in
     print(f"Found {len(issue_hosts)} server(s) with kernel issues.\n")
     hosts = [h for h in issue_hosts if  filter.filter(h[0])]
     print(f"Filtered to  {len(hosts)} server(s)\n")
+    allowed = set(apply_plugin_holds(config, [h[0] for h in hosts]))
+    hosts = [h for h in hosts if h[0] in allowed]
 
 
     results: dict[str, str] = {}
@@ -131,6 +184,9 @@ def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: in
         if available:
             parts.append("kernel update available in apt")
         print(f"{hostname}: {', '.join(parts)}")
+        if dry_run:
+            print("  Would reboot (dry run).")
+            continue
         answer = input("  Reboot (N/y)? ").strip().lower()
         if answer == 'y':
             try:
@@ -160,6 +216,7 @@ def do_kernel(conn: psycopg.Connection, account: str, keyfile: Path, timeout: in
         for hostname, status in results.items():
             if status == 'ok':
                 print(f"  {hostname}: back online")
+                clear_kernel_needs_reboot(conn, hostname)
             else:
                 print(f"  {hostname}: ERROR - did not respond within {REBOOT_TIMEOUT}s")
 
@@ -326,7 +383,7 @@ def apply_conffile_choices_remote(hostname: str, account: str, keyfile: Path,
 
 
 def do_update(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int,
-              host_spec:HostSpec):
+              host_spec:HostSpec, config: dict, dry_run: bool = False):
     from update_tracker.database import report as db_report
     issues = db_report(conn, host_spec)
 
@@ -340,11 +397,16 @@ def do_update(conn: psycopg.Connection, account: str, keyfile: Path, timeout: in
 
     # Prompt all hosts first
     print(f"Found {len(hosts)} server(s) needing updates.\n")
+    if dry_run:
+        candidates = host_spec.only_these or hosts
+        for hostname in apply_plugin_holds(config, list(candidates)):
+            print(f"{hostname}: would be updated (dry run)")
+        return
     if host_spec.only_these:
-        hosts_to_update = host_spec.only_these
+        hosts_to_update = apply_plugin_holds(config, list(host_spec.only_these))
     else:
         hosts_to_update = []
-        for hostname in hosts:
+        for hostname in apply_plugin_holds(config, hosts):
             if hostname in never:
                 print(f"{hostname}: never updated")
             else:
@@ -449,13 +511,53 @@ def do_apply(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int
             print(f"FAILED: {e}")
             update_tracker_logger.error(f"{hostname}: apply upgrade exception: {e}")
 
-BLURB = """kernel reboots servers with old kernels"""
+BLURB = """\
+actions:
+  kernel   List servers that have a newer kernel installed (reboot required)
+           or available in apt, and prompt for each whether to reboot it.
+           Rebooted servers are polled over SSH until they respond or
+           the reboot timeout expires.
+  update   Find servers never updated or last updated longer ago than the
+           configured cutoff. Prompt for each (N/y/q to skip/yes/quit), or
+           use -s to select servers without prompting. Runs
+           apt-get update and apt-get upgrade concurrently on the selected
+           servers; dpkg conffile prompts are asked interactively and the
+           answer (keep old / install new) is stored in the database.
+  apply    For servers with stored conffile choices, prompt to apply them
+           (move or remove the .dpkg-new files), re-run apt-get upgrade, and
+           clear the stored choices on success.
+  reboot   Not yet implemented.
+
+plugins:
+  For kernel and update, each module in the plugins directory that defines
+  status(PluginConfig) -> PluginStatus is run if config has a top-level key
+  with the module's name. The key's value is passed as PluginConfig.config
+  along with the candidate servers; servers in the returned "hold" list
+  are never rebooted or updated.
+
+options:
+  --dry-run     Show which servers would be rebooted (kernel) or updated
+                (update) without prompting or changing anything.
+  -s, --server  Limit to the named server(s); may be repeated. For kernel,
+                restricts the prompts to those servers. For update, the
+                servers are updated without prompting.
+  -l, --loglevel  Python logging level (e.g. DEBUG, INFO, WARN).
+  --yaml        YAML configuration file (ansible inventory, cutoffs, database).
+"""
+
+
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    """Show defaults and keep the epilog's line breaks."""
+
+
 def main():
-    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter,epilog=BLURB)
+    parser = argparse.ArgumentParser(formatter_class=_HelpFormatter, epilog=BLURB)
     parser.add_argument('action', choices=['reboot', 'update', 'kernel', 'apply'],
                         help="Action to perform")
     add_common_args(parser)
     parser.add_argument('-s', '--server', action='append', help="limit to just these servers")
+    parser.add_argument('--dry-run', action='store_true',
+                        help="show which servers would be rebooted/updated, change nothing")
 
     args = parser.parse_args()
     filter.limit(args.server)
@@ -472,10 +574,10 @@ def main():
         inv = query_ansible(a['config'], a['inventory'])
 
     if args.action == 'kernel':
-        do_kernel(conn, inv.account, inv.keyfile, timeout)
+        do_kernel(conn, inv.account, inv.keyfile, timeout, config, args.dry_run)
     elif args.action == 'update':
         host_spec = HostSpec(args.server, build_host_limits(config))
-        do_update(conn, inv.account, inv.keyfile, timeout, host_spec)
+        do_update(conn, inv.account, inv.keyfile, timeout, host_spec, config, args.dry_run)
     elif args.action == 'apply':
         do_apply(conn, inv.account, inv.keyfile, timeout)
     elif args.action == 'reboot':
