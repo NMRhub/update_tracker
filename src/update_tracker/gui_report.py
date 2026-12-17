@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import datetime
+import sys
 
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment
 from PySide6.QtWidgets import (
@@ -15,8 +16,11 @@ from update_tracker.database import report
 
 class UpdateTrackerWindow(QMainWindow):
     def __init__(self, config: dict, host_limits: dict, show_all: bool = False, dry_run: bool = False,
-                 current_ubuntu: str | None = None):
+                 current_ubuntu: str | None = None, yaml_path: str | None = None,
+                 loglevel: str = 'WARN'):
         super().__init__()
+        self.yaml_path = yaml_path
+        self.loglevel = loglevel
         self.config = config
         self.host_limits = host_limits
         self.show_all = show_all
@@ -59,10 +63,14 @@ class UpdateTrackerWindow(QMainWindow):
         btn_layout = QHBoxLayout()
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.clicked.connect(self.load_report)
+        self.rescan_btn = QPushButton("Rescan Issue Servers")
+        self.rescan_btn.setToolTip("Re-run scan on every server listed in the report tabs")
+        self.rescan_btn.clicked.connect(self.run_rescan)
         update_label = "Update Selected (dry run)" if dry_run else "Update Selected"
         self.update_btn = QPushButton(update_label)
         self.update_btn.clicked.connect(self.run_update)
         btn_layout.addWidget(self.refresh_btn)
+        btn_layout.addWidget(self.rescan_btn)
         btn_layout.addStretch()
         btn_layout.addWidget(self.update_btn)
         main_layout.addLayout(btn_layout)
@@ -165,21 +173,46 @@ class UpdateTrackerWindow(QMainWindow):
             return
 
         ansible_config = str(self.config['ansible']['config'])
+
+        tasks = []
+        for hostname in selected:
+            args = [hostname + ',', '-m', 'shell', '-a', f'sudo {update_script}']
+            if self.dry_run:
+                args.append('--check')
+            tasks.append((hostname, 'ansible', args))
+
+        self._start_processes(tasks, ansible_config)
+
+    def run_rescan(self):
+        hosts = sorted({h for h, _cb in self.server_checkboxes})
+        if not hosts:
+            self._set_output_placeholder("No servers with reported issues to rescan.")
+            return
+        ansible_config = str(self.config['ansible']['config'])
+
+        # Single scan process (one DB connection) handling all hosts
+        args = ['-c', 'from update_tracker.main import main; main()', '-l', self.loglevel]
+        if self.yaml_path:
+            args += ['--yaml', self.yaml_path]
+        for hostname in hosts:
+            args += ['-s', hostname]
+
+        self._start_processes([("Rescan", sys.executable, args)], ansible_config)
+
+    def _start_processes(self, tasks: list[tuple[str, str, list[str]]], ansible_config: str):
+        """Start one process per (tab label, program, args) task."""
         self._clear_output_tabs()
         self.active_processes = {}
         self.host_output_widgets = {}
-        self.pending_count = len(selected)
+        self.pending_count = len(tasks)
 
-        for hostname in selected:
+        for hostname, program, args in tasks:
             output_edit = QTextEdit()
             output_edit.setReadOnly(True)
             self.output_tabs.addTab(output_edit, hostname)
             self.host_output_widgets[hostname] = output_edit
 
-            args = [hostname + ',', '-m', 'shell', '-a', f'sudo {update_script}']
-            if self.dry_run:
-                args.append('--check')
-            output_edit.append(f"Running: ansible {' '.join(args)}\n")
+            output_edit.append(f"Running: {program} {' '.join(args)}\n")
 
             process = QProcess(self)
             env = QProcessEnvironment.systemEnvironment()
@@ -195,10 +228,11 @@ class UpdateTrackerWindow(QMainWindow):
                 lambda exit_code, _status, h=hostname: self._on_host_finished(exit_code, h)
             )
             self.active_processes[process] = hostname
-            process.start('ansible', args)
+            process.start(program, args)
 
         self.update_btn.setEnabled(False)
         self.refresh_btn.setEnabled(False)
+        self.rescan_btn.setEnabled(False)
 
     def _on_host_stdout(self, process: QProcess, hostname: str):
         data = process.readAllStandardOutput().data().decode('utf-8', errors='replace')
@@ -214,6 +248,7 @@ class UpdateTrackerWindow(QMainWindow):
         if self.pending_count == 0:
             self.update_btn.setEnabled(True)
             self.refresh_btn.setEnabled(True)
+            self.rescan_btn.setEnabled(True)
             self.load_report()
 
 
@@ -232,7 +267,8 @@ def main():
     current_ubuntu = str(config['current ubuntu']) if 'current ubuntu' in config else None
     app = QApplication([])
     window = UpdateTrackerWindow(config, host_limits, show_all=args.show_all, dry_run=args.dry_run,
-                                 current_ubuntu=current_ubuntu)
+                                 current_ubuntu=current_ubuntu, yaml_path=args.yaml,
+                                 loglevel=args.loglevel)
     window.show()
     app.exec()
 

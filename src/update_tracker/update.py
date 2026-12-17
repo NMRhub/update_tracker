@@ -333,6 +333,54 @@ def run_apt_upgrade(hostname: str, account: str, keyfile: Path, timeout: int,
     return False, combined.strip()[-500:] or f"exit code {proc.returncode}"
 
 
+_RPM_FAMILY = ('alma', 'rocky', 'red hat', 'redhat', 'rhel', 'centos', 'oracle', 'fedora', 'scientific')
+
+
+def get_operating_systems(conn: psycopg.Connection) -> dict[str, str]:
+    """Map hostname -> operating_system from audit.operating_system."""
+    cursor = conn.cursor()
+    cursor.execute('SELECT hostname, operating_system FROM audit.operating_system')
+    return {row[0]: row[1] for row in cursor.fetchall()}
+
+
+def package_manager(operating_system: str | None) -> str:
+    """Return 'dnf' for RHEL-family operating systems, otherwise 'apt'.
+    Hosts with no recorded operating system are assumed to be Ubuntu."""
+    if operating_system and any(k in operating_system.lower() for k in _RPM_FAMILY):
+        return 'dnf'
+    return 'apt'
+
+
+def run_dnf_upgrade(hostname: str, account: str, keyfile: Path, timeout: int) -> tuple[bool, str]:
+    """Run dnf -y upgrade --refresh on an RPM-based host. Returns (success, message)."""
+    try:
+        result = subprocess.run(
+            ['ssh'] + _ssh_opts(keyfile, timeout) + [
+                f'{account}@{hostname}',
+                '/usr/bin/sudo /usr/bin/dnf -y upgrade --refresh',
+            ],
+            capture_output=True, text=True, timeout=APT_UPGRADE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {APT_UPGRADE_TIMEOUT}s"
+    combined = (result.stdout or '') + (result.stderr or '')
+    for line in combined.splitlines():
+        update_tracker_logger.debug(f"{hostname}: {line}")
+    if result.returncode == 0:
+        return True, "done"
+    return False, combined.strip()[-500:] or f"exit code {result.returncode}"
+
+
+def run_upgrade(hostname: str, account: str, keyfile: Path, timeout: int,
+                pkg_mgr: str = 'apt',
+                conffile_choices: dict[str, str] | None = None,
+                prompt_queue: queue.Queue | None = None) -> tuple[bool, str]:
+    """Run the operating-system appropriate upgrade (apt or dnf)."""
+    if pkg_mgr == 'dnf':
+        return run_dnf_upgrade(hostname, account, keyfile, timeout)
+    return run_apt_upgrade(hostname, account, keyfile, timeout, conffile_choices, prompt_queue)
+
+
 def find_dpkg_new_files(hostname: str, account: str, keyfile: Path, timeout: int) -> list[str]:
     """Return list of .dpkg-new paths on the remote host (conffile conflicts)."""
     result = subprocess.run(
@@ -428,10 +476,13 @@ def do_update(conn: psycopg.Connection, account: str, keyfile: Path, timeout: in
     futures: dict[concurrent.futures.Future, str] = {}
     results: dict[str, tuple[bool, str]] = {}
 
+    os_map = get_operating_systems(conn)
     with concurrent.futures.ThreadPoolExecutor() as executor:
         for hostname in hosts_to_update:
-            f = executor.submit(run_apt_upgrade, hostname, account, keyfile, timeout,
-                                None, prompt_queue)
+            pkg_mgr = package_manager(os_map.get(hostname))
+            update_tracker_logger.info(f"{hostname}: using {pkg_mgr}")
+            f = executor.submit(run_upgrade, hostname, account, keyfile, timeout,
+                                pkg_mgr, None, prompt_queue)
             futures[f] = hostname
 
         pending = set(futures.keys())
@@ -477,7 +528,11 @@ def do_apply(conn: psycopg.Connection, account: str, keyfile: Path, timeout: int
         print("No stored conffile choices.")
         return
 
+    os_map = get_operating_systems(conn)
     for hostname in hosts:
+        if package_manager(os_map.get(hostname)) != 'apt':
+            print(f"\n{hostname}: not apt-based, conffile choices do not apply")
+            continue
         choices = get_conffile_choices(conn, hostname)
         print(f"\n{hostname}: {len(choices)} stored conffile choice(s)")
         for conffile, choice in sorted(choices.items()):
@@ -520,13 +575,14 @@ actions:
   update   Find servers never updated or last updated longer ago than the
            configured cutoff. Prompt for each (N/y/q to skip/yes/quit), or
            use -s to select servers without prompting. Runs
-           apt-get update and apt-get upgrade concurrently on the selected
-           servers; dpkg conffile prompts are asked interactively and the
+           the upgrade concurrently on the selected servers: dnf for
+           AlmaLinux/Rocky/RHEL-family hosts listed in audit.operating_system,
+           apt-get update and upgrade for everything else (hosts not in the
+           table are assumed to be Ubuntu); dpkg conffile prompts are asked interactively and the
            answer (keep old / install new) is stored in the database.
   apply    For servers with stored conffile choices, prompt to apply them
            (move or remove the .dpkg-new files), re-run apt-get upgrade, and
            clear the stored choices on success.
-  reboot   Not yet implemented.
 
 plugins:
   For kernel and update, each module in the plugins directory that defines
@@ -552,7 +608,7 @@ class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescrip
 
 def main():
     parser = argparse.ArgumentParser(formatter_class=_HelpFormatter, epilog=BLURB)
-    parser.add_argument('action', choices=['reboot', 'update', 'kernel', 'apply'],
+    parser.add_argument('action', choices=['update', 'kernel', 'apply'],
                         help="Action to perform")
     add_common_args(parser)
     parser.add_argument('-s', '--server', action='append', help="limit to just these servers")
@@ -580,8 +636,6 @@ def main():
         do_update(conn, inv.account, inv.keyfile, timeout, host_spec, config, args.dry_run)
     elif args.action == 'apply':
         do_apply(conn, inv.account, inv.keyfile, timeout)
-    elif args.action == 'reboot':
-        print("reboot action not yet implemented")
 
     conn.close()
 

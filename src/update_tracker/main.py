@@ -66,8 +66,8 @@ def main():
     add_common_args(parser)
     parser.add_argument('-r','--resample',action='store_true',
                         help="Only sample overdue servers")
-    parser.add_argument('-s', '--server', default=None,
-                        help="Only sample this single server")
+    parser.add_argument('-s', '--server', action='append', default=None,
+                        help="Only sample this server (may be repeated)")
     parser.add_argument('-n', '--now', action='store_true',
                         help="Resample all hosts regardless of last sample time")
     parser.add_argument('--reset', action='store_true',help='delete all update database entries') 
@@ -99,8 +99,8 @@ def main():
         sys.exit(0)
     # Determine which hosts to sample
     if args.server:
-        hosts_to_sample = [args.server]
-        update_tracker_logger.info(f"Single-server mode: sampling {args.server}")
+        hosts_to_sample = list(dict.fromkeys(args.server))
+        update_tracker_logger.info(f"Server mode: sampling {', '.join(hosts_to_sample)}")
     elif args.resample:
         # Check each host against its per-host limits to find overdue ones
         cursor = conn.cursor()
