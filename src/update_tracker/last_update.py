@@ -2,9 +2,7 @@ import concurrent.futures
 import datetime
 import re
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from update_tracker import SshUser, update_tracker_logger
 
@@ -28,7 +26,6 @@ class LastUpdate:
 
 
 class UpdateChecker:
-    _REMOTE_SCRIPT = '/tmp/_check_kernel.py'
     _KERNEL_SCRIPT = """\
 import datetime, re, subprocess, sys
 
@@ -114,20 +111,13 @@ else:
             '-o', 'StrictHostKeyChecking=no',
             '-o', 'UserKnownHostsFile=/dev/null',
         ]
-        self.scp_base = ['scp'] + self._ssh_opts
-        self._local_script: Path | None = None
         self._executor = concurrent.futures.ThreadPoolExecutor()
 
     def __enter__(self):
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
-            f.write(self._KERNEL_SCRIPT)
-            self._local_script = Path(f.name)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._executor.shutdown(wait=False)
-        if self._local_script is not None:
-            self._local_script.unlink(missing_ok=True)
         return False
 
     def submit(self, hostname: str) -> concurrent.futures.Future:
@@ -139,7 +129,7 @@ else:
         remote_user_host = f'{self._account}@{hostname}'
         ssh_base = ['ssh'] + self._ssh_opts + [remote_user_host]
 
-        system_info = self._check_system(ssh_base, remote_user_host)
+        system_info = self._check_system(ssh_base)
 
         if system_info.ubuntu_version is not None:
             last_upgrade_date = self._parse_apt_history(ssh_base)
@@ -175,12 +165,13 @@ else:
                             last_upgrade_date = current_date
         return last_upgrade_date
 
-    def _check_system(self, ssh_base: list, remote_user_host: str) -> KernelStatus:
-        scp_cmd = self.scp_base + [str(self._local_script), f'{remote_user_host}:{self._REMOTE_SCRIPT}']
-        subprocess.run(scp_cmd, capture_output=True, timeout=self.subprocess_timeout)
-
+    def _check_system(self, ssh_base: list) -> KernelStatus:
+        # Send the script over stdin: a file in a shared directory such as /tmp could be
+        # replaced, or have its imports shadowed, by any local user on the remote host.
+        # -I (isolated mode) keeps the working directory and user site off sys.path.
         result = subprocess.run(
-            ssh_base + [f'python3 {self._REMOTE_SCRIPT}'],
+            ssh_base + ['python3 -I -'],
+            input=self._KERNEL_SCRIPT,
             capture_output=True,
             text=True,
             timeout=self.subprocess_timeout,
