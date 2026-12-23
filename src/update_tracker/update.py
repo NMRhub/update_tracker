@@ -121,7 +121,7 @@ def load_plugins(config: dict) -> list[tuple[str, Callable[[PluginConfig], Plugi
 
 def apply_plugin_holds(config: dict, hosts: list[str]) -> list[str]:
     """Return hosts with those held by any plugin removed."""
-    held = {}
+    held: dict[str, list[str]] = {}  # host -> ["plugin: reason", ...]
     for name, fn in load_plugins(pconfig := config['plugins']):
         try:
             result = fn(PluginConfig(pconfig[name], list(hosts)))
@@ -130,10 +130,12 @@ def apply_plugin_holds(config: dict, hosts: list[str]) -> list[str]:
             raise
         update_tracker_logger.info(f"plugin {name}: hold {result.hold}")
         for h in result.hold:
-            held[h] = name
+            reason = result.reasons.get(h, 'no reason given')
+            update_tracker_logger.info(f"plugin {name}: {h} held: {reason}")
+            held.setdefault(h, []).append(f"{name}: {reason}")
     for hostname in hosts:
         if hostname in held:
-            print(f"{hostname}: held by plugin {held[hostname]}, skipping")
+            print(f"{hostname}: held, skipping ({'; '.join(held[hostname])})")
     return [h for h in hosts if h not in held]
 
 

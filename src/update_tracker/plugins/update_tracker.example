@@ -1,0 +1,118 @@
+---
+ansible:
+  config: /etc/ansible/ansible.cfg
+  inventory: [production, virtual_running]
+update script: /nmrbox-system/bin/update-reboot.sh
+current ubuntu: 24
+cutoffs:
+  ssh seconds: 60
+  sample hours: 12
+  production:
+    uptime days: 96
+    update days: 96
+  virtual_running:
+    uptime days: 30
+    update days: 30
+database:
+  host: data17.nmrhub.org
+  user: gweatherby
+  database: registry
+mail template: developer vm
+reply: gweatherby@uchc.edu
+smtpmailer:
+  host: smtp.ionos.com
+  port: 587
+  username: support@nmrhub.org
+  from username: true
+plugins:
+  keycloak:
+    port: 9000
+    timeout seconds: 15
+    expected nodes: 3
+    servers:
+      - keycloak1.nmrhub.org
+      - keycloak2.nmrhub.org
+      - keycloak3.nmrhub.org
+  opensearch:
+    port: 9200
+    timeout seconds: 15
+    expected nodes: 3
+    servers:
+      - opensearch1.nmrhub.org
+      - opensearch2.nmrhub.org
+      - opensearch3.nmrhub.org
+    account:
+      user: healthmon
+      password: ***** 
+    opendashboard:
+      port: 5601
+      timeout seconds: 15
+      servers: [opendashboard1.nmrhub.org, opendashboard2.nmrhub.org]
+      keepalived: [opendashboard.nmrhub.org]
+  bind:
+    servers: [bind1.nmrbox.org, bind2.nmrbox.org]
+    query name: nmrhub.org
+  production:
+    - aluminum.nmrbox.org
+    - antimony.nmrbox.org
+    - argon.nmrbox.org
+    - arsenic.nmrbox.org
+    - babbage.nmrbox.org
+    - barium.nmrbox.org
+    - beryllium.nmrbox.org
+    - bromine.nmrbox.org
+    - cadmium.nmrbox.org
+    - calcium.nmrbox.org
+    - cerium.nmrbox.org
+    - cesium.nmrbox.org
+    - chlorine.nmrbox.org
+    - chromium.nmrbox.org
+    - cobalt.nmrbox.org
+    - compute-1.bmrb.io
+    - compute-2.bmrb.io
+    - compute-3.bmrb.io
+    - compute-4.bmrb.io
+    - compute-5.bmrb.io
+    - compute-6.bmrb.io
+    - compute-7.bmrb.io
+    - copper.nmrbox.org
+    - fluorine.nmrbox.org
+    - francium.nmrbox.org
+    - gallium.nmrbox.org
+    - gauss.nmrbox.org
+    - germanium.nmrbox.org
+    - indium.nmrbox.org
+    - iodine.nmrbox.org
+    - iron.nmrbox.org
+    - krypton.nmrbox.org
+    - lanthanum.nmrbox.org
+    - lead.nmrbox.org
+    - magnesium.nmrbox.org
+    - manganese.nmrbox.org
+    - matlab1.nmrbox.org
+    - matlab2.nmrbox.org
+    - matlab3.nmrbox.org
+    - molybdenum.nmrbox.org
+    - nickel.nmrbox.org
+    - niobium.nmrbox.org
+    - nitrogen.nmrbox.org
+    - palladium.nmrbox.org
+    - phosphorus.nmrbox.org
+    - potassium.nmrbox.org
+    - radium.nmrbox.org
+    - rubidium.nmrbox.org
+    - selenium.nmrbox.org
+    - silicon.nmrbox.org
+    - silver.nmrbox.org
+    - sodium.nmrbox.org
+    - strontium.nmrbox.org
+    - sulfur.nmrbox.org
+    - tellurium.nmrbox.org
+    - tin.nmrbox.org
+    - titanium.nmrbox.org
+    - turing.nmrbox.org
+    - vanadium.nmrbox.org
+    - xenon.nmrbox.org
+    - yttrium.nmrbox.org
+    - zinc.nmrbox.org
+    - zirconium.nmrbox.org

@@ -117,7 +117,11 @@ Owner names and emails come from `public.persons`.
 `status(PluginConfig) -> PluginStatus` and has a top-level key of the same name
 under `plugins` in the config. The plugin receives its config and the list of
 candidate servers, and returns a `hold` list of servers that must not be
-touched now. Held servers are skipped by `kernel` and `update`.
+touched now, plus an optional `reasons` dict mapping each held server to a
+human readable explanation (`PluginStatus(hold, reasons)`; `one_at_a_time()` in
+`plugins/__init__.py` builds both for the common one-node-at-a-time rule).
+Held servers are skipped by `kernel` and `update`, and the reasons are printed
+(and shown in the GUI's "Held" tab) and logged at INFO.
 
 | Plugin | Behaviour |
 |---|---|

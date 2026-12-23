@@ -4,11 +4,11 @@ from update_tracker.plugins import PluginConfig, PluginStatus
 
 
 def dns_answering(server: str, settings: dict) -> bool:
-    """True if server answers a DNS query for settings['query name'] on settings['port']."""
+    """True if server answers a DNS query for settings['query name']."""
     h = settings['query name']
     try:
         pretty_subprocess.run(('/usr/bin/dig','+short',f"@{server}",h),capture_output=True,check=True)
-    except:
+    except Exception:
         update_tracker_logger.exception(f"{h} query on {server}")
         return False
     return True
@@ -23,7 +23,9 @@ def status(config: PluginConfig) -> PluginStatus:
     allowed = needing_update[0]
     others = [s for s in servers if s != allowed]
     # Check every other server (no short circuit) so each problem is logged.
-    results = [dns_answering(s, config.config) for s in others]
-    if all(results):
-        return PluginStatus([s for s in servers if s != allowed])
-    return PluginStatus(list(servers))
+    failed = [s for s in others if not dns_answering(s, config.config)]
+    if not failed:
+        return PluginStatus(others, {s: f"only one server at a time; {allowed} goes first"
+                                     for s in others})
+    reason = f"DNS query for {config.config['query name']} not answered by {', '.join(failed)}"
+    return PluginStatus(list(servers), {s: reason for s in servers})
